@@ -15,7 +15,7 @@ razonable pero no reproduce el estándar clínico exacto — ver disclaimer en r
 import numpy as np
 
 from vascular.caliber import compute_skeleton, caliber_map
-from fundus.roi_extractor import estimate_disc_radius
+from fundus.roi_extractor import drive_scale_factor, estimate_disc_radius
 
 ARTERY, VEIN = 0, 1
 
@@ -30,12 +30,16 @@ def measurement_zone_mask(shape, disc_pos, disc_radius: float,
 
 
 def compute_avr(image_bgr: np.ndarray, vessel_mask: np.ndarray, p_artery: np.ndarray,
-                 p_vein: np.ndarray, disc_pos, fov_mask: np.ndarray = None) -> dict:
+                 p_vein: np.ndarray, disc_pos, fov_mask: np.ndarray = None, disc_radius: float = None) -> dict:
     """
     Retorna dict con AVR y detalle: calibre promedio de arterias/venas dentro de la zona
     de medición, y cuántos píxeles de esqueleto se clasificaron de cada tipo.
+    disc_radius: el que ya calculó fundus/preprocess.py (escalado al tamaño de la foto); si no se
+    pasa, se estima acá con la escala de la foto.
     """
-    disc_radius = estimate_disc_radius(image_bgr, disc_pos, fov_mask=fov_mask)
+    if disc_radius is None:
+        disc_radius = estimate_disc_radius(image_bgr, disc_pos, fov_mask=fov_mask,
+                                           scale=drive_scale_factor(image_bgr))
     zone = measurement_zone_mask(image_bgr.shape, disc_pos, disc_radius)
 
     skeleton = compute_skeleton(vessel_mask)

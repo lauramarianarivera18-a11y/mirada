@@ -94,8 +94,24 @@ def detect_optic_disc(frame: np.ndarray, fov_mask: np.ndarray = None, blur_ksize
     return (int(cx), int(cy))
 
 
+# Diámetro del campo retinal de DRIVE (537-545 px en las 20 de training, medido con
+# vascular.fov_scale.estimate_fov_diameter_px): la escala en la que se calibraron las constantes en
+# píxeles de este módulo y de fundus/disc_hybrid.py (desenfoques, radios, umbrales de distancia).
+REFERENCE_FOV_DIAMETER_PX = 540.0
+DOWNSCALE_ABOVE = 1.25  # fotos hasta ~675 px de campo se tratan como DRIVE (factor 1, sin cambios)
+
+
+def drive_scale_factor(frame: np.ndarray) -> float:
+    """Cuántas veces más grande es el campo retinal de esta foto que el de DRIVE (1.0 si es
+    parecido o más chico). Ej. HRF (3504x2336, campo ~3264 px): ~6.0."""
+    from vascular.fov_scale import estimate_fov_diameter_px
+
+    factor = estimate_fov_diameter_px(frame) / REFERENCE_FOV_DIAMETER_PX
+    return factor if factor > DOWNSCALE_ABOVE else 1.0
+
+
 def estimate_disc_radius(frame: np.ndarray, disc_pos, fov_mask: np.ndarray = None,
-                          blur_ksize: int = 51, search_radius: float = 80.0) -> float:
+                          blur_ksize: int = 51, search_radius: float = 80.0, scale: float = 1.0) -> float:
     """
     Radio real del disco óptico (sqrt(área/pi) del blob de brillo que contiene disc_pos, o el
     más cercano dentro de search_radius). A diferencia de una búsqueda independiente del blob
@@ -104,9 +120,15 @@ def estimate_disc_radius(frame: np.ndarray, disc_pos, fov_mask: np.ndarray = Non
     del esquema híbrido (fundus/disc_hybrid.py) por convergencia de vasos en vez de brillo, el
     radio igual corresponde a ESE disco y no a otro blob brillante (ej. un reflejo) que quedó
     más grande o más brillante en otra parte de la imagen.
+
+    scale: drive_scale_factor() de la foto. Las constantes en píxeles (desenfoque, búsqueda y
+    radio por defecto) están en escala DRIVE; en HRF sin escalar el radio caía a 21 px (03_dr).
     """
+    fallback = 30.0 * scale  # fallback razonable para imágenes ~565x584, escalado
     if disc_pos is None:
-        return 30.0  # fallback razonable para imágenes ~565x584
+        return fallback
+    blur_ksize = int(round(blur_ksize * scale)) | 1
+    search_radius = search_radius * scale
 
     green = frame[:, :, 1] if frame.ndim == 3 else frame
     blurred = cv2.GaussianBlur(green, (blur_ksize, blur_ksize), 0)
@@ -116,14 +138,14 @@ def estimate_disc_radius(frame: np.ndarray, disc_pos, fov_mask: np.ndarray = Non
 
     valid = blurred[fov_mask > 0]
     if valid.size == 0:
-        return 30.0
+        return fallback
 
     thresh_val = np.percentile(valid, 90)  # más laxo que el 98 de detect_optic_disc: acá interesa
                                             # el contorno completo del disco, no solo su núcleo
     bright = ((blurred >= thresh_val) & (fov_mask > 0)).astype(np.uint8) * 255
     contours, _ = cv2.findContours(bright, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
-        return 30.0
+        return fallback
 
     point = (float(disc_pos[0]), float(disc_pos[1]))
     best, best_dist = None, None
@@ -134,10 +156,10 @@ def estimate_disc_radius(frame: np.ndarray, disc_pos, fov_mask: np.ndarray = Non
             best, best_dist = c, dist
 
     if best is None or best_dist > search_radius:
-        return 30.0
+        return fallback
 
     area = cv2.contourArea(best)
-    return max(float(np.sqrt(area / np.pi)), 10.0)
+    return max(float(np.sqrt(area / np.pi)), 10.0 * scale)
 
 
 def detect_macula(frame: np.ndarray, disc_pos=None, fov_mask: np.ndarray = None,

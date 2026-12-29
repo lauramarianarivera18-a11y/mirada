@@ -19,8 +19,8 @@ from pathlib import Path
 from fundus.color_balance import (normalize_green_channel, gray_world_balance,
                                    remove_reflections, apply_clahe_contrast)
 from fundus.roi_extractor import (compute_fov_mask, detect_optic_disc, detect_macula, draw_roi,
-                                   estimate_disc_radius)
-from fundus.disc_hybrid import detect_optic_disc_hybrid
+                                   estimate_disc_radius, drive_scale_factor)
+from fundus.disc_seg import predict_disc
 from fundus.storage import load_image, DICOM_EXTS
 
 
@@ -41,6 +41,23 @@ def parse_args():
     return p.parse_args()
 
 
+def detect_disc(frame: np.ndarray, clahe_img: np.ndarray, fov_mask: np.ndarray) -> dict:
+    """Disco óptico con el modelo de segmentación (fundus/disc_seg.py, 2026-12-28). Contra
+    anotación experta, centro a menos de medio radio: IDRiD 100 %, PAPILA 99 %, DRIVE 95 %
+    (el esquema híbrido anterior: 89 / 67 / 75 %); radio dentro de ±10 % en el 90 % (antes ±25 %
+    en el 69 %). Si el modelo no encuentra disco (2 de 656 fotos), cae a la heurística de brillo y
+    marca needs_review."""
+    seg = predict_disc(frame)
+    if seg["pos"] is not None:
+        reason = ("confianza baja del modelo de disco" if seg["needs_review"] else "")
+        return {"pos": seg["pos"], "radius": seg["radius"], "confidence": seg["confidence"],
+                "needs_review": seg["needs_review"], "reason": reason}
+    pos = detect_optic_disc(clahe_img, fov_mask=fov_mask)
+    radius = estimate_disc_radius(clahe_img, pos, fov_mask=fov_mask, scale=drive_scale_factor(frame))
+    return {"pos": pos, "radius": radius, "confidence": seg["confidence"], "needs_review": True,
+            "reason": "el modelo no encontró el disco; posición por brillo"}
+
+
 def preprocess_image(frame: np.ndarray) -> dict:
     """Corre el pipeline completo. Retorna dict con cada etapa y las posiciones detectadas."""
     balanced = gray_world_balance(frame)
@@ -48,22 +65,21 @@ def preprocess_image(frame: np.ndarray) -> dict:
     # "clean" (sin CLAHE) es el dominio correcto para los modelos de vasos/A-V (vascular/), que
     # se entrenaron sobre DRIVE/RITE crudos — el CLAHE exagera el contraste de la textura de
     # fondo y hace que esos modelos sobre-detecten vasos donde no hay (~30% de la imagen en vez
-    # de ~9%). El disco/mácula sí usan clahe_img: la heurística y el modelo SMDG se calibraron
-    # sobre ese dominio.
+    # de ~9%). La mácula y el respaldo por brillo del disco usan clahe_img; el modelo de disco
+    # usa la foto original (normaliza el color por su cuenta).
     clahe_img = apply_clahe_contrast(clean)
     green_norm = normalize_green_channel(clean)
 
     fov_mask, fov_center, fov_radius = compute_fov_mask(clahe_img)
-    heuristic_disc_pos = detect_optic_disc(clahe_img, fov_mask=fov_mask)
-    hybrid = detect_optic_disc_hybrid(frame, clahe_img, heuristic_disc_pos)
-    disc_pos = hybrid["pos"]
+    disc = detect_disc(frame, clahe_img, fov_mask)
+    disc_pos = disc["pos"]
     macula_pos = detect_macula(clahe_img, disc_pos=disc_pos, fov_mask=fov_mask,
                                 fov_center=fov_center, fov_radius=fov_radius)
-    disc_radius = estimate_disc_radius(clahe_img, disc_pos, fov_mask=fov_mask)
+    disc_radius = disc["radius"]
     # La mácula no se dibuja: por ahora no alimenta ningún cálculo aguas abajo (a diferencia del
     # disco, que define la zona de medición del AVR), así que no aporta marcarla en la imagen.
     # Sigue detectándose (macula_pos abajo) por si se necesita más adelante.
-    annotated = draw_roi(clahe_img, disc_pos, None, needs_review=hybrid["needs_review"],
+    annotated = draw_roi(clahe_img, disc_pos, None, needs_review=disc["needs_review"],
                           disc_radius=disc_radius)
 
     return {
@@ -75,10 +91,9 @@ def preprocess_image(frame: np.ndarray) -> dict:
         "disc_pos": disc_pos,
         "disc_radius": disc_radius,
         "macula_pos": macula_pos,
-        "disc_needs_review": hybrid["needs_review"],
-        "disc_model_pos": hybrid["model_pos"],
-        "disc_conv_pos": hybrid["conv_pos"],
-        "disc_review_reason": hybrid["reason"],
+        "disc_needs_review": disc["needs_review"],
+        "disc_confidence": disc["confidence"],
+        "disc_review_reason": disc["reason"],
         "fov_mask": fov_mask,
         "fov_center": fov_center,
         "fov_radius": fov_radius,
@@ -115,7 +130,7 @@ def process_one(path: Path, output_dir: Path, show: bool, save: bool, win_size=W
 
     if result["disc_pos"] is not None:
         print(f"→ Disco óptico detectado en: {result['disc_pos']} "
-              f"(modelo SMDG: {result['disc_model_pos']}, convergencia de vasos: {result['disc_conv_pos']})")
+              f"(radio {result['disc_radius']:.0f} px, confianza {result['disc_confidence']:.2f})")
         if result["disc_needs_review"]:
             print(f"  [AVISO] {result['disc_review_reason']} — revisar manualmente.")
     else:

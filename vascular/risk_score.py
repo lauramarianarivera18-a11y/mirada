@@ -57,10 +57,16 @@ from fundus.storage import load_image, dicom_metadata
 # variabilidad y tortuosidad (AUC 0.85); el AVR no (AUC 0.34, invertido). Con estos umbrales las
 # fotos tipo DRIVE salen casi todas ALTO (0/2/18): los umbrales son por cámara, recalibrar con
 # sanos del retinógrafo propio cuando haya. Antes (DRIVE training): 0.44 / 1.09 / 0.115 / 0.588.
+# AVR_LOW recalibrado (mismo p25 de los sanos HRF) al cambiar el disco óptico al modelo de
+# segmentación fundus/disc_seg.py: centro y radio del disco, y con ellos la zona de medición del
+# AVR, ahora salen de una máscara del disco (radio ±10 % del experto en el 90 % de las fotos).
+# Disco "revisar" en HRF 40/45 -> 0/45. El AVR sigue sin separar enfermos (AUC RD 0.34, glaucoma
+# 0.46): el límite está en el clasificador A/V, no en el disco. HRF (BAJO/MOD/ALTO): sanos 4/7/4,
+# RD 0/4/11, glaucoma 4/10/1.
 REL_VARIABILITY_HIGH = 0.579  # variabilidad de calibre (std/mean) por encima de esto: vaso irregular
 TORTUOSITY_HIGH = 1.087       # tortuosidad por encima de esto: vasos más curvados de lo típico
 DENSITY_LOW = 0.138           # densidad vascular por debajo de esto: posible rarefacción vascular
-AVR_LOW = 0.629               # AVR por debajo de esto: arterias angostas
+AVR_LOW = 0.623               # AVR por debajo de esto: arterias angostas (0.629 con el disco anterior)
 
 DEFAULT_OUTPUT = "reports/"
 AV_MODEL_PATH = "models/av_classifier_gw.pth"  # 2026-12-28: entrenado con gray-world+reflejos (antes: av_classifier.pth, crudo)
@@ -144,7 +150,8 @@ def compute_metrics(frame, vessel_mask, av_model_path: Path, av_probs=None) -> d
     elif p_artery is None:
         metrics["avr_unavailable_reason"] = f"falta entrenar el modelo ({av_model_path})"
     else:
-        avr_result = compute_avr(result["clahe"], vessel_mask, p_artery, p_vein, disc_pos, fov_mask=fov_mask)
+        avr_result = compute_avr(result["clahe"], vessel_mask, p_artery, p_vein, disc_pos, fov_mask=fov_mask,
+                                 disc_radius=result["disc_radius"])
         metrics["avr"] = avr_result["avr"]
         metrics["avr_detail"] = avr_result
 
