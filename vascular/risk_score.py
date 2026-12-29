@@ -7,8 +7,8 @@ que sí tiene esa distinción) + vascular/avr.py para calcular un AVR real. Si e
 (models/av_classifier.pth) no está entrenado, o no se detecta el disco óptico, cae de nuevo
 al proxy sin AVR (calibre, variabilidad, densidad, tortuosidad).
 
-Los umbrales del score están calibrados contra la distribución observada en las 20 imágenes
-de DRIVE/RITE (ver notas abajo), NO contra un protocolo clínico estandarizado (Knudtson).
+Los umbrales del score están calibrados contra la distribución observada en los 15 sanos de HRF
+(retinógrafo Canon CR-1; ver notas abajo), NO contra un protocolo clínico estandarizado (Knudtson).
 Es un proxy relativo para uso del proyecto, no un diagnóstico.
 
 Uso (imagen ORIGINAL, no fundus_processed/ — ver nota de dominio en vascular/segmentation.py):
@@ -47,13 +47,23 @@ from fundus.storage import load_image, dicom_metadata
 # eran representativos. Valores viejos (con la máscara rota): 0.68 / 1.10 / 0.25 / 0.76.
 # Recalibrados 2026-11-01 para models/unet_drive_gw.pth sobre las 20 imágenes de DRIVE/training
 # (antes: 0.45 / 1.09 / 0.11 / 0.74). Si cambia el segmentador, hay que recalibrarlos.
-REL_VARIABILITY_HIGH = 0.44   # variabilidad de calibre (std/mean) por encima de esto: vaso irregular
-TORTUOSITY_HIGH = 1.09        # tortuosidad por encima de esto: vasos más curvados de lo típico
-DENSITY_LOW = 0.115           # densidad vascular por debajo de esto: posible rarefacción vascular
-AVR_LOW = 0.63                 # AVR por debajo de esto (~p25 sobre las 20 imágenes de referencia): arterias angostas
+#
+# Recalibrados 2026-12-28 al cambiar a models/unet_fives_e010.pth (+ reescalado de FOV chico) y
+# models/av_classifier_gw.pth, ahora sobre los 15 SANOS de HRF (*_h, retinógrafo Canon CR-1) en vez
+# de DRIVE: las métricas dependen de la cámara (variabilidad mediana 0.44 en DRIVE vs 0.57 en HRF
+# sanos; densidad 0.10 vs 0.14) y con umbrales de DRIVE ninguna foto HRF salía BAJO. Mismo método
+# (p75 / p25). Resultado en HRF (BAJO/MOD/ALTO): sanos 4/7/4, retinopatía diabética 0/5/10,
+# glaucoma 4/10/1 (evaluado sobre el mismo HRF, n=15 por grupo: orientativo). Separan RD:
+# variabilidad y tortuosidad (AUC 0.85); el AVR no (AUC 0.34, invertido). Con estos umbrales las
+# fotos tipo DRIVE salen casi todas ALTO (0/2/18): los umbrales son por cámara, recalibrar con
+# sanos del retinógrafo propio cuando haya. Antes (DRIVE training): 0.44 / 1.09 / 0.115 / 0.588.
+REL_VARIABILITY_HIGH = 0.579  # variabilidad de calibre (std/mean) por encima de esto: vaso irregular
+TORTUOSITY_HIGH = 1.087       # tortuosidad por encima de esto: vasos más curvados de lo típico
+DENSITY_LOW = 0.138           # densidad vascular por debajo de esto: posible rarefacción vascular
+AVR_LOW = 0.629               # AVR por debajo de esto: arterias angostas
 
 DEFAULT_OUTPUT = "reports/"
-AV_MODEL_PATH = "models/av_classifier.pth"
+AV_MODEL_PATH = "models/av_classifier_gw.pth"  # 2026-12-28: entrenado con gray-world+reflejos (antes: av_classifier.pth, crudo)
 
 
 def parse_args():
@@ -70,8 +80,8 @@ def parse_args():
 def get_av_probs(frame_bgr, av_model_path: Path):
     """
     Retorna (p_artery, p_vein) del clasificador A/V, o (None, None) si no está entrenado.
-    frame_bgr: imagen ORIGINAL (no CLAHE) — av_classifier.py entrena sobre RITE crudo, igual
-    que unet_model.py sobre DRIVE crudo (ver nota de dominio en vascular/segmentation.py).
+    frame_bgr: imagen ORIGINAL (no CLAHE). Se le aplica gray-world + reflejos, el mismo
+    preprocesado con el que se entrenó models/av_classifier_gw.pth (y unet_drive_gw.pth).
     """
     if not av_model_path.exists():
         return None, None
@@ -82,7 +92,7 @@ def get_av_probs(frame_bgr, av_model_path: Path):
     model.to(device).eval()
     clean = remove_reflections(gray_world_balance(frame_bgr))
     rgb = cv2.cvtColor(clean, cv2.COLOR_BGR2RGB)
-    return infer_av_probs(model, rgb, ckpt["mean"], ckpt["std"], device=device)
+    return infer_av_probs(model, rgb, ckpt["mean"], ckpt["std"], device=device, tiled=True)
 
 
 def compute_metrics(frame, vessel_mask, av_model_path: Path, av_probs=None) -> dict:
@@ -196,7 +206,7 @@ def main():
         "metrics": metrics,
         "risk_level": risk_level,
         "risk_factors": factors,
-        "disclaimer": "Score proxy calibrado contra el dataset DRIVE/RITE, no validado clínicamente. "
+        "disclaimer": "Score proxy calibrado contra los sanos del dataset HRF, no validado clínicamente. "
                        "El AVR (si está disponible) usa una zona de medición simplificada, no el "
                        "protocolo clínico estandarizado (Knudtson revised formula, 6 vasos principales). "
                        "El clasificador arteria/vena tiene ~72% de exactitud (vs. 50% al azar) — en "

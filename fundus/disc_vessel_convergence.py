@@ -44,7 +44,10 @@ def detect_disc_by_convergence(frame: np.ndarray, model=None, threshold: float =
     if model is None:
         model = load_vessel_model()
     m, mean, std = model
-    vessel_mask, dt_ms = segment(m, mean, std, frame, threshold)
+    # Baldosas sin reescalado (2026-12-28): con imagen completa la GPU se quedaba sin memoria en fotos
+    # de retinógrafo (HRF 3504x2336). En las 20 de DRIVE/training el disco queda en el mismo píxel que
+    # con imagen completa (máscaras 0-3 px distintas), así que la calibración de disc_hybrid sigue valiendo.
+    vessel_mask, dt_ms = segment(m, mean, std, frame, threshold, upscale_small_fov=False)
     if vessel_mask.sum() == 0:
         return None
 

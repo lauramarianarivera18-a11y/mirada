@@ -24,6 +24,9 @@ from PIL import Image
 from tqdm import tqdm
 
 from vascular.unet_model import UNet, get_device, pad_to_multiple, DEPTH, BASE_CHANNELS
+# Fotos con el mismo balance de blancos + reflejos que aplica risk_score.get_av_probs() antes de
+# inferir (antes se entrenaba crudo: en RITE test eso costaba 73 % -> 59 % de exactitud balanceada).
+from vascular.unet_model import _load_rgb as _load_fundus
 
 DEFAULT_DATA_DIR = "fundus_images/dataset_drive_av/AV_groundTruth/training"
 DEFAULT_OUTPUT = "models/av_classifier.pth"
@@ -69,7 +72,7 @@ def split_train_val(triplets, n_val=4, seed=0):
 def compute_norm_stats(triplets):
     pixels = []
     for img_path, _ in triplets:
-        img = _load_rgb(img_path).astype(np.float32) / 255.0
+        img = _load_fundus(img_path).astype(np.float32) / 255.0
         pixels.append(img.reshape(-1, 3))
     pixels = np.concatenate(pixels, axis=0)
     return pixels.mean(axis=0), pixels.std(axis=0) + 1e-6
@@ -83,7 +86,7 @@ class RiteAVPatchDataset(torch.utils.data.Dataset):
 
         self.images, self.labels, self.labeled_coords = [], [], []
         for img_path, av_path in triplets:
-            img = _load_rgb(img_path).astype(np.float32) / 255.0
+            img = _load_fundus(img_path).astype(np.float32) / 255.0
             labels = av_label_map(_load_rgb(av_path))
             self.images.append(img)
             self.labels.append(labels)
@@ -125,8 +128,14 @@ class RiteAVPatchDataset(torch.utils.data.Dataset):
 
 
 @torch.no_grad()
-def infer_av_probs(model, rgb_uint8: np.ndarray, mean, std, device="cpu", multiple=2 ** DEPTH):
-    """Retorna (prob_arteria, prob_vena), cada una HxW en [0,1]."""
+def infer_av_probs(model, rgb_uint8: np.ndarray, mean, std, device="cpu", multiple=2 ** DEPTH, tiled=False):
+    """Retorna (prob_arteria, prob_vena), cada una HxW en [0,1].
+    tiled=True usa baldosas de 512 px (vascular/tiling.py): necesario en fotos de retinógrafo
+    (ej. HRF 3504x2336), donde la imagen completa agota la memoria de la GPU de la Jetson."""
+    if tiled:
+        from vascular.tiling import infer_tiled_pytorch
+        probs = infer_tiled_pytorch(model, rgb_uint8, mean, std, multiple=multiple, output_channels=2)
+        return probs[ARTERY], probs[VEIN]
     img = rgb_uint8.astype(np.float32) / 255.0
     padded, orig_h, orig_w = pad_to_multiple(img, multiple)
     norm = (padded - mean) / std
@@ -140,7 +149,7 @@ def infer_av_probs(model, rgb_uint8: np.ndarray, mean, std, device="cpu", multip
 def evaluate(model, val_triplets, mean, std, device="cpu"):
     correct = total = 0
     for img_path, av_path in val_triplets:
-        img = _load_rgb(img_path)
+        img = _load_fundus(img_path)
         labels = av_label_map(_load_rgb(av_path))
         p_artery, p_vein = infer_av_probs(model, img, mean, std, device)
         pred = np.where(p_artery >= p_vein, ARTERY, VEIN)
