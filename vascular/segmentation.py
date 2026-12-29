@@ -64,25 +64,18 @@ def parse_args():
     return p.parse_args()
 
 
-# Motor TensorRT por checkpoint (commit 12, vascular/trt_infer.py). Solo el modelo FIVES tiene
-# motor; el resto (ej. unet_drive_gw en disc_vessel_convergence) sigue en PyTorch.
-TRT_ENGINES = {"unet_fives_e010.pth": Path("models/engines/unet_fives_e010_fp32.engine")}
-
-
 def load_model(model_path: Path, use_trt=True):
+    """Carga el checkpoint en PyTorch y, si tiene motor TensorRT compilado (vascular/trt_infer.py,
+    ENGINES: FIVES y unet_drive_gw), lo adjunta como model.trt_predictor."""
     model_path = Path(model_path)
     ckpt = torch.load(model_path, map_location="cpu", weights_only=False)
     model = UNet(base=ckpt["base_channels"], depth=ckpt["depth"])
     model.load_state_dict(ckpt["state_dict"])
     model.to(get_device()).eval()
     model.trt_predictor = None
-    engine = TRT_ENGINES.get(model_path.name)
-    if use_trt and engine is not None and engine.exists() and torch.cuda.is_available():
-        try:
-            from vascular.trt_infer import TrtTilePredictor
-            model.trt_predictor = TrtTilePredictor(engine)
-        except Exception as e:  # sin tensorrt o motor de otra versión: sigue en PyTorch
-            print(f"[WARN] No se pudo usar TensorRT ({e}); se usa PyTorch")
+    if use_trt and torch.cuda.is_available():
+        from vascular.trt_infer import predictor_for
+        model.trt_predictor = predictor_for(model_path)
     return model, np.array(ckpt["mean"]), np.array(ckpt["std"])
 
 

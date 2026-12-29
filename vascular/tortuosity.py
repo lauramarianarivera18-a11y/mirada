@@ -63,8 +63,18 @@ def tortuosity_index(vessel_mask: np.ndarray, min_chord_px: float = 15.0) -> dic
     labeled, n_segments = label(segments_mask, structure=np.ones((3, 3)))
     ratios = []
 
+    # Píxeles agrupados por segmento en una sola pasada (antes: np.where(labeled == seg_id) por
+    # segmento, que recorría la imagen entera miles de veces — 25 s en una foto HRF). El orden
+    # estable conserva el orden fila-columna de np.where, así que el resultado es idéntico.
+    ys_all, xs_all = np.nonzero(labeled)
+    labs = labeled[ys_all, xs_all]
+    order = np.argsort(labs, kind="stable")
+    ys_all, xs_all, labs = ys_all[order], xs_all[order], labs[order]
+    bounds = np.searchsorted(labs, np.arange(1, n_segments + 2))
+
     for seg_id in range(1, n_segments + 1):
-        ys, xs = np.where(labeled == seg_id)
+        ys = ys_all[bounds[seg_id - 1]:bounds[seg_id]]
+        xs = xs_all[bounds[seg_id - 1]:bounds[seg_id]]
         if len(ys) < 4:
             continue
         pixel_set = set(zip(ys.tolist(), xs.tolist()))

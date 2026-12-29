@@ -85,14 +85,33 @@ def get_av_probs(frame_bgr, av_model_path: Path):
     """
     if not av_model_path.exists():
         return None, None
-    ckpt = torch.load(av_model_path, map_location="cpu", weights_only=False)
-    model = UNet(out_ch=2, base=ckpt["base_channels"], depth=ckpt["depth"])
-    model.load_state_dict(ckpt["state_dict"])
-    device = get_device()
-    model.to(device).eval()
+    model, mean, std, trt = _load_av_model(av_model_path)
     clean = remove_reflections(gray_world_balance(frame_bgr))
     rgb = cv2.cvtColor(clean, cv2.COLOR_BGR2RGB)
-    return infer_av_probs(model, rgb, ckpt["mean"], ckpt["std"], device=device, tiled=True)
+    if trt is not None:  # motor TensorRT (vascular/trt_infer.py): mismas baldosas, en la GPU
+        from vascular.trt_infer import tiled_probabilities_trt
+        probs = tiled_probabilities_trt(rgb, mean, std, trt, output_channels=2)
+        return probs[0], probs[1]  # 0 = arteria, 1 = vena (igual que av_classifier.py)
+    return infer_av_probs(model, rgb, mean, std, device=get_device(), tiled=True)
+
+
+_AV_CACHE = {}
+
+
+def _load_av_model(av_model_path: Path):
+    """Carga el clasificador A/V una sola vez por proceso (antes se releía del disco en cada foto)."""
+    key = str(Path(av_model_path).resolve())
+    if key not in _AV_CACHE:
+        ckpt = torch.load(av_model_path, map_location="cpu", weights_only=False)
+        model = UNet(out_ch=2, base=ckpt["base_channels"], depth=ckpt["depth"])
+        model.load_state_dict(ckpt["state_dict"])
+        model.to(get_device()).eval()
+        trt = None
+        if torch.cuda.is_available():
+            from vascular.trt_infer import predictor_for
+            trt = predictor_for(av_model_path)
+        _AV_CACHE[key] = (model, ckpt["mean"], ckpt["std"], trt)
+    return _AV_CACHE[key]
 
 
 def compute_metrics(frame, vessel_mask, av_model_path: Path, av_probs=None) -> dict:
