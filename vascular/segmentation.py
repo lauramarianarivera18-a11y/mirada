@@ -57,17 +57,32 @@ def parse_args():
     p.add_argument("--tile-size", type=int, default=DEFAULT_TILE_SIZE, help="Lado fijo de baldosa (default: 512)")
     p.add_argument("--halo", type=int, default=DEFAULT_HALO, help="Contexto descartado en bordes internos (default: 128)")
     p.add_argument("--full-image", action="store_true", help="Inferencia de imagen completa (anterior); consume más memoria")
+    p.add_argument("--no-trt", action="store_true", help="No usar el motor TensorRT aunque exista")
     p.add_argument("--show", action="store_true", help="Muestra original + vasos superpuestos")
     p.add_argument("--save", action="store_true", help="Guarda la máscara en --output (default: no guarda)")
     p.add_argument("--win-size", type=int, nargs=2, default=list(WIN_SIZE), metavar=("W", "H"))
     return p.parse_args()
 
 
-def load_model(model_path: Path):
+# Motor TensorRT por checkpoint (commit 12, vascular/trt_infer.py). Solo el modelo FIVES tiene
+# motor; el resto (ej. unet_drive_gw en disc_vessel_convergence) sigue en PyTorch.
+TRT_ENGINES = {"unet_fives_e010.pth": Path("models/engines/unet_fives_e010_fp32.engine")}
+
+
+def load_model(model_path: Path, use_trt=True):
+    model_path = Path(model_path)
     ckpt = torch.load(model_path, map_location="cpu", weights_only=False)
     model = UNet(base=ckpt["base_channels"], depth=ckpt["depth"])
     model.load_state_dict(ckpt["state_dict"])
     model.to(get_device()).eval()
+    model.trt_predictor = None
+    engine = TRT_ENGINES.get(model_path.name)
+    if use_trt and engine is not None and engine.exists() and torch.cuda.is_available():
+        try:
+            from vascular.trt_infer import TrtTilePredictor
+            model.trt_predictor = TrtTilePredictor(engine)
+        except Exception as e:  # sin tensorrt o motor de otra versión: sigue en PyTorch
+            print(f"[WARN] No se pudo usar TensorRT ({e}); se usa PyTorch")
     return model, np.array(ckpt["mean"]), np.array(ckpt["std"])
 
 
@@ -97,8 +112,14 @@ def segment(model, mean, std, image_bgr: np.ndarray, threshold: float, *,
                     scale = min(MAX_UPSCALE, FIVES_FIT_MEDIAN_FOV_DIAMETER_PX / fov_d)
             net_rgb = rgb if scale == 1.0 else cv2.resize(
                 rgb, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_LINEAR)
-            prob = infer_tiled_pytorch(model, net_rgb, mean, std, device=next(model.parameters()).device,
-                                       tile_size=tile_size, halo=halo, multiple=2 ** len(model.downs))
+            trt = getattr(model, "trt_predictor", None)
+            if trt is not None and (tile_size, halo) == (DEFAULT_TILE_SIZE, DEFAULT_HALO):
+                from vascular.trt_infer import tiled_probabilities_trt
+                prob = tiled_probabilities_trt(net_rgb, mean, std, trt, tile_size=tile_size, halo=halo,
+                                               multiple=2 ** len(model.downs))
+            else:
+                prob = infer_tiled_pytorch(model, net_rgb, mean, std, device=next(model.parameters()).device,
+                                           tile_size=tile_size, halo=halo, multiple=2 ** len(model.downs))
             if scale != 1.0:
                 prob = np.clip(cv2.resize(prob, (w, h), interpolation=cv2.INTER_LINEAR), 0.0, 1.0)
         finally:
@@ -128,9 +149,9 @@ def main():
         print(f"[ERROR] No se pudo leer la imagen: {input_path}")
         sys.exit(1)
 
-    print(f"→ Cargando modelo PyTorch ({get_device().upper()})... ", end="")
-    model, mean, std = load_model(model_path)
-    print("OK")
+    print(f"→ Cargando modelo ({get_device().upper()})... ", end="")
+    model, mean, std = load_model(model_path, use_trt=not args.no_trt)
+    print("OK (TensorRT)" if model.trt_predictor is not None else "OK (PyTorch)")
 
     mask, dt_ms = segment(model, mean, std, image, args.threshold, tile_size=args.tile_size,
                           halo=args.halo, full_image=args.full_image)
