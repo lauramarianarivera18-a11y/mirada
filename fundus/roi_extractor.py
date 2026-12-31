@@ -13,6 +13,30 @@ import cv2
 import numpy as np
 
 
+MIN_FOV_AGREEMENT = 0.95  # IoU mínimo entre los dos métodos para quedarse con el de Otsu
+
+
+def _fov_circle_from_background(frame: np.ndarray, rel: float = 0.12):
+    """Círculo (cx, cy, radio) de la retina con un umbral apenas por encima del fondo de las esquinas,
+    sobre el canal más brillante. None si no hay contorno."""
+    g = frame.max(axis=2) if frame.ndim == 3 else frame
+    h, w = g.shape[:2]
+    s = max(1, min(h, w) // 512)
+    small = cv2.resize(g, (w // s, h // s), interpolation=cv2.INTER_AREA)
+    c = max(4, min(small.shape) // 25)
+    corners = np.concatenate([small[:c, :c], small[:c, -c:], small[-c:, :c], small[-c:, -c:]], axis=None)
+    background = float(np.median(corners))
+    thresh = max(10.0, background + rel * (float(np.percentile(small, 75)) - background))
+    kernel = np.ones((5, 5), np.uint8)
+    mask = cv2.morphologyEx((small > thresh).astype(np.uint8), cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    (cx, cy), radius = cv2.minEnclosingCircle(max(contours, key=cv2.contourArea))
+    return int(cx * s), int(cy * s), int(min(radius * s, min(w, h) / 2))
+
+
 def compute_fov_mask(frame: np.ndarray, thresh: int = 10):
     """
     Detecta el área visible de la retina (excluye el fondo negro del recorte circular).
@@ -25,6 +49,11 @@ def compute_fov_mask(frame: np.ndarray, thresh: int = 10):
     un reflejo cerca del borde como "disco"). El resultado también se fuerza a un círculo
     macizo acotado a los límites de la imagen, en vez de un polígono de contorno que puede
     fugarse si el ruido de fondo se conecta con la retina al dilatar/cerrar.
+
+    2026-12-30: Otsu separa zonas claras de oscuras DENTRO de la retina si la foto es oscura o tiene
+    luz despareja (29 de 200 fotos de FIVES; en la peor el campo quedaba en 2 % de la imagen y se
+    borraban los vasos del resto). Se contrasta con _fov_circle_from_background(): si coinciden se
+    conserva el resultado de Otsu tal cual, si no, vale el que mide contra el fondo.
     """
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
     h, w = gray.shape[:2]
@@ -37,6 +66,11 @@ def compute_fov_mask(frame: np.ndarray, thresh: int = 10):
 
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
+        alt = _fov_circle_from_background(frame)
+        if alt is not None:
+            clean_mask = np.zeros((h, w), np.uint8)
+            cv2.circle(clean_mask, alt[:2], alt[2], 255, -1)
+            return clean_mask, alt[:2], alt[2]
         return np.full((h, w), 255, np.uint8), (w // 2, h // 2), min(w, h) // 2
 
     largest = max(contours, key=cv2.contourArea)
@@ -45,6 +79,15 @@ def compute_fov_mask(frame: np.ndarray, thresh: int = 10):
 
     clean_mask = np.zeros((h, w), np.uint8)
     cv2.circle(clean_mask, (int(cx), int(cy)), int(radius), 255, -1)
+
+    alt = _fov_circle_from_background(frame)
+    if alt is not None:
+        alt_mask = np.zeros((h, w), np.uint8)
+        cv2.circle(alt_mask, alt[:2], alt[2], 255, -1)
+        inter = cv2.countNonZero(cv2.bitwise_and(clean_mask, alt_mask))
+        union = cv2.countNonZero(cv2.bitwise_or(clean_mask, alt_mask))
+        if inter < MIN_FOV_AGREEMENT * union:
+            return alt_mask, alt[:2], alt[2]
     return clean_mask, (int(cx), int(cy)), int(radius)
 
 

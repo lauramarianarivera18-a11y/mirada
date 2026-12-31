@@ -4,11 +4,11 @@ Commit 10 — Métricas vasculares y score de riesgo.
 El doc original pedía AVR (razón arteria/vena). Al principio no se calculaba (DRIVE/commit 9
 no distinguen arteria de vena), pero se sumó un clasificador A/V (hoy vascular/av_seg.py, entrenado
 sobre RITE, HRF-AV, LES-AV y RAV) + vascular/avr.py para calcular un AVR real. Si el modelo
-(models/av_seg_a.pth) no está entrenado, o no se detecta el disco óptico, cae de nuevo
-al proxy sin AVR (calibre, variabilidad, densidad, tortuosidad).
+(models/av_seg_a.pth) no está entrenado, o no se detecta el disco óptico, el
+score usa solo la densidad vascular.
 
-Los umbrales del score están calibrados contra la distribución observada en los 15 sanos de HRF
-(retinógrafo Canon CR-1; ver notas abajo), NO contra un protocolo clínico estandarizado (Knudtson).
+El score compara densidad vascular y AVR con los sanos de una cámara de referencia (--camera, ver
+CAMERA_REFERENCES), NO con un protocolo clínico estandarizado (Knudtson).
 Es un proxy relativo para uso del proyecto, no un diagnóstico.
 
 Uso (imagen ORIGINAL, no fundus_processed/ — ver nota de dominio en vascular/segmentation.py):
@@ -35,45 +35,31 @@ from fundus.preprocess import preprocess_image
 from fundus.color_balance import gray_world_balance, remove_reflections
 from fundus.storage import load_image, dicom_metadata
 
-# Umbrales calibrados contra las 20 imágenes de DRIVE/RITE (~percentil 75 de cada métrica,
-# o percentil 25 para AVR/densidad ya que valores más bajos = más riesgo). No son puntos de
-# corte clínicos estandarizados — son relativos a este dataset de referencia. La literatura
-# general de calibre vascular retinal (ej. estudios poblacionales tipo ARIC) asocia un AVR
-# reducido con mayor riesgo cardiovascular/hipertensivo, en la misma dirección que se usa acá.
+# Score (2026-12-30): densidad vascular + AVR. Cada una se mide como cuánto cae por debajo de la
+# mediana de los SANOS de la misma cámara, en desvíos robustos (1.4826 * MAD); el score es el
+# promedio de las dos (0 = sano típico, más alto = más alejado).
+#   MODERADO: por encima del percentil 75 de los sanos.   ALTO: por encima del percentil 90.
 #
-# Recalibrados en la sesión 2026-09-05 tras arreglar el bug de dominio del segmentador de vasos
-# (ver vascular/segmentation.py) — la máscara vieja sobre-detectaba ~30% de la imagen como vaso
-# en vez de ~9%, así que calibre/variabilidad/densidad/tortuosidad calculados sobre ella no
-# eran representativos. Valores viejos (con la máscara rota): 0.68 / 1.10 / 0.25 / 0.76.
-# Recalibrados 2026-11-01 para models/unet_drive_gw.pth sobre las 20 imágenes de DRIVE/training
-# (antes: 0.45 / 1.09 / 0.11 / 0.74). Si cambia el segmentador, hay que recalibrarlos.
+# Antes se contaban umbrales superados de cuatro métricas (calibrados en 15 sanos de HRF): en FIVES
+# ningún sano salía BAJO y se marcaban ALTO más sanos (82 %) que enfermos. Variabilidad de calibre y
+# tortuosidad separan retinopatía en HRF (AUC ~0.85) pero se invierten en FIVES (0.45 / 0.36): quedan
+# en el reporte como dato, sin contar para el nivel.
 #
-# Recalibrados 2026-12-28 al cambiar a models/unet_fives_e010.pth (+ reescalado de FOV chico) y
-# models/av_classifier_gw.pth, ahora sobre los 15 SANOS de HRF (*_h, retinógrafo Canon CR-1) en vez
-# de DRIVE: las métricas dependen de la cámara (variabilidad mediana 0.44 en DRIVE vs 0.57 en HRF
-# sanos; densidad 0.10 vs 0.14) y con umbrales de DRIVE ninguna foto HRF salía BAJO. Mismo método
-# (p75 / p25). Resultado en HRF (BAJO/MOD/ALTO): sanos 4/7/4, retinopatía diabética 0/5/10,
-# glaucoma 4/10/1 (evaluado sobre el mismo HRF, n=15 por grupo: orientativo). Separan RD:
-# variabilidad y tortuosidad (AUC 0.85); el AVR no (AUC 0.34, invertido). Con estos umbrales las
-# fotos tipo DRIVE salen casi todas ALTO (0/2/18): los umbrales son por cámara, recalibrar con
-# sanos del retinógrafo propio cuando haya. Antes (DRIVE training): 0.44 / 1.09 / 0.115 / 0.588.
-# AVR_LOW recalibrado (mismo p25 de los sanos HRF) al cambiar el disco óptico al modelo de
-# segmentación fundus/disc_seg.py: centro y radio del disco, y con ellos la zona de medición del
-# AVR, ahora salen de una máscara del disco (radio ±10 % del experto en el 90 % de las fotos).
-# Disco "revisar" en HRF 40/45 -> 0/45. El AVR sigue sin separar enfermos (AUC RD 0.34, glaucoma
-# 0.46): el límite está en el clasificador A/V, no en el disco. HRF (BAJO/MOD/ALTO): sanos 4/7/4,
-# RD 0/4/11, glaucoma 4/10/1.
-REL_VARIABILITY_HIGH = 0.579  # variabilidad de calibre (std/mean) por encima de esto: vaso irregular
-TORTUOSITY_HIGH = 1.087       # tortuosidad por encima de esto: vasos más curvados de lo típico
-DENSITY_LOW = 0.138           # densidad vascular por debajo de esto: posible rarefacción vascular
-#
-# AVR_LOW recalibrado 2026-12-30 (mismo p25 de los 15 sanos HRF) al cambiar el clasificador A/V a
-# models/av_seg_a.pth. El anterior llamaba arteria a muchas venas y achicaba el AVR (~0.2-0.3 bajo el
-# calculado con las etiquetas del experto); el nuevo no tiene sesgo (HRF apartado: error abs. 0.033).
-# AUC del AVR sanos vs RD: 0.34 -> 0.84 (IC95 0.68-0.96); glaucoma 0.46 -> 0.69 (0.49-0.86, no
-# concluyente). HRF (BAJO/MOD/ALTO): sanos 3/9/3, RD 0/2/13, glaucoma 3/7/5. Orientativo: n=15 por
-# grupo, umbral ajustado en esos mismos sanos y 33 de las 45 fotos se usaron en el entrenamiento A/V.
-AVR_LOW = 0.896               # AVR por debajo de esto: arterias angostas (0.623 con av_classifier_gw.pth)
+# Marcados ALTO ajustando con la mitad de los sanos y probando en el resto (sanos / RD / glaucoma):
+# FIVES 12 / 49 / 50 %, HRF 19 / 62 / 56 %. Se escapa cerca de la mitad de los enfermos: no sirve
+# para descartar enfermedad. Las métricas dependen de la cámara: para otra hay que agregar su
+# referencia con fotos de sanos propias (idealmente ~50). Si cambian el segmentador, el disco o el
+# clasificador A/V, hay que recalcularlas.
+# métrica: (mediana, desvío robusto) de los sanos; cuts: percentiles 75 y 90 del score en esos sanos.
+CAMERA_REFERENCES = {
+    "hrf": {"vascular_density": (0.144, 0.0133), "avr": (0.980, 0.0904), "cuts": (0.490, 0.775), "n": 15},
+    "fives": {"vascular_density": (0.114, 0.0193), "avr": (0.928, 0.0882), "cuts": (0.722, 1.354), "n": 50},
+}
+DEFAULT_CAMERA = "hrf"
+SCORE_METRICS = {"vascular_density": "densidad vascular baja", "avr": "AVR reducido"}
+Z_LIMITS = (-3.0, 6.0)  # que una sola métrica extrema no domine
+FACTOR_Z = 1.0          # se informa como factor si cae al menos un desvío
+MIN_READABLE_DENSITY = 0.02  # con menos vasos que esto lo más probable es una foto ilegible: se avisa
 
 DEFAULT_OUTPUT = "reports/"
 AV_MODEL_PATH = "models/av_seg_a.pth"  # 2026-12-30: vascular/av_seg.py, fase A (antes: av_classifier_gw.pth)
@@ -85,7 +71,9 @@ def parse_args():
     p.add_argument("--mask", type=str, required=True, help="Máscara de vasos (commit 9)")
     p.add_argument("--session", type=str, required=True, help="Identificador de sesión/paciente")
     p.add_argument("--output", type=str, default=DEFAULT_OUTPUT, help="Carpeta de reportes (default: reports/)")
-    p.add_argument("--av-model", type=str, default=AV_MODEL_PATH, help="Checkpoint del clasificador A/V (AVR_LOW solo vale para el default)")
+    p.add_argument("--av-model", type=str, default=AV_MODEL_PATH, help="Checkpoint del clasificador A/V (las referencias solo valen para el default)")
+    p.add_argument("--camera", choices=sorted(CAMERA_REFERENCES), default=DEFAULT_CAMERA,
+                   help=f"Referencia de sanos con la que se compara (default: {DEFAULT_CAMERA})")
     p.add_argument("--show", action="store_true", help="Muestra original + arteria (rojo) / vena (azul)")
     return p.parse_args()
 
@@ -95,7 +83,7 @@ def get_av_probs(frame_bgr, av_model_path: Path):
     Retorna (p_artery, p_vein) del clasificador A/V, o (None, None) si no está entrenado.
     frame_bgr: imagen ORIGINAL (no CLAHE). Se le aplica gray-world + reflejos, el mismo
     preprocesado con el que se entrenaron los dos modelos. Acepta models/av_seg_a.pth y también el
-    anterior, models/av_classifier_gw.pth (con --av-model; AVR_LOW está calibrado para el nuevo).
+    anterior, models/av_classifier_gw.pth (con --av-model; CAMERA_REFERENCES está calculado con el nuevo).
     """
     if not av_model_path.exists():
         return None, None
@@ -169,29 +157,28 @@ def compute_metrics(frame, vessel_mask, av_model_path: Path, av_probs=None) -> d
                                  disc_radius=result["disc_radius"])
         metrics["avr"] = avr_result["avr"]
         metrics["avr_detail"] = avr_result
+        if avr_result["avr"] is None:
+            metrics["avr_unavailable_reason"] = "no se ven venas en la zona de medición"
 
     return metrics
 
 
-def compute_risk(metrics: dict) -> tuple:
-    """Retorna (nivel, lista de factores presentes)."""
-    factors = []
-    if metrics["caliber_relative_variability"] > REL_VARIABILITY_HIGH:
-        factors.append("calibre irregular")
-    if metrics["tortuosity_index"] > TORTUOSITY_HIGH:
-        factors.append("tortuosidad elevada")
-    if metrics["vascular_density"] < DENSITY_LOW:
-        factors.append("posible rarefacción vascular")
-    if metrics["avr"] is not None and metrics["avr"] < AVR_LOW:
-        factors.append("AVR reducido")
-
-    if len(factors) == 0:
-        level = "BAJO"
-    elif len(factors) == 1:
-        level = "MODERADO"
-    else:
-        level = "ALTO"
-    return level, factors
+def compute_risk(metrics: dict, camera: str = DEFAULT_CAMERA) -> dict:
+    """Retorna {"level", "score", "factors", "deviations", "camera"}. Sin AVR el score usa solo la
+    densidad (y "avr" no aparece en deviations)."""
+    ref = CAMERA_REFERENCES[camera]
+    deviations = {}
+    for name in SCORE_METRICS:
+        if metrics[name] is not None:
+            median, spread = ref[name]
+            z = (median - metrics[name]) / spread
+            deviations[name] = min(max(z, Z_LIMITS[0]), Z_LIMITS[1])
+    score = sum(deviations.values()) / len(deviations)
+    moderate, high = ref["cuts"]
+    level = "ALTO" if score > high else "MODERADO" if score > moderate else "BAJO"
+    factors = [SCORE_METRICS[k] for k, z in deviations.items() if z >= FACTOR_Z]
+    return {"level": level, "score": round(score, 2), "factors": factors,
+            "deviations": {k: round(z, 2) for k, z in deviations.items()}, "camera": camera}
 
 
 def main():
@@ -216,7 +203,10 @@ def main():
     av_model_path = Path(args.av_model)
     av_probs = get_av_probs(image, av_model_path)
     metrics = compute_metrics(image, vessel_mask, av_model_path, av_probs=av_probs)
-    risk_level, factors = compute_risk(metrics)
+    risk = compute_risk(metrics, args.camera)
+    image_warning = None
+    if metrics["vascular_density"] < MIN_READABLE_DENSITY:
+        image_warning = "Casi no se ven vasos: revisar la calidad de la foto antes de usar el resultado"
 
     print("─" * 45)
     print(f"REPORTE VASCULAR — {args.session}")
@@ -230,9 +220,13 @@ def main():
     print(f"Variabilidad de calibre:    {metrics['caliber_relative_variability']}")
     print(f"Densidad vascular:          {metrics['vascular_density']}")
     print("─" * 45)
-    print(f"Score de riesgo (proxy, no clínico): {risk_level}")
-    if factors:
-        print(f"Factores detectados: {', '.join(factors)}")
+    print(f"Score de riesgo (proxy, no clínico): {risk['level']} ({risk['score']}, referencia {args.camera})")
+    if risk["factors"]:
+        print(f"Factores detectados: {', '.join(risk['factors'])}")
+    if metrics["avr"] is None:
+        print("[WARN] Sin AVR: el score usa solo la densidad vascular")
+    if image_warning:
+        print(f"[WARN] {image_warning}")
     print("─" * 45)
 
     output_dir = Path(args.output)
@@ -245,9 +239,14 @@ def main():
         "mask": str(mask_path),
         "dicom": dicom_metadata(input_path) or None,
         "metrics": metrics,
-        "risk_level": risk_level,
-        "risk_factors": factors,
-        "disclaimer": "Score proxy calibrado contra los sanos del dataset HRF, no validado clínicamente. "
+        "risk_level": risk["level"],
+        "risk_score": risk["score"],
+        "risk_factors": risk["factors"],
+        "risk_deviations": risk["deviations"],
+        "risk_camera_reference": args.camera,
+        "image_warning": image_warning,
+        "disclaimer": f"Score proxy relativo a {CAMERA_REFERENCES[args.camera]['n']} sanos del dataset {args.camera.upper()}, no validado "
+                       "clínicamente: no detecta cerca de la mitad de los enfermos, BAJO no descarta enfermedad. "
                        "El AVR (si está disponible) usa una zona de medición simplificada, no el "
                        "protocolo clínico estandarizado (Knudtson revised formula, 6 vasos principales). "
                        "El clasificador arteria/vena acierta 93-96% en fotos apartadas de RITE, HRF y RAV; "
