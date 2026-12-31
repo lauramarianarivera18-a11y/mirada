@@ -11,6 +11,9 @@ El score compara densidad vascular y AVR con los sanos de una cámara de referen
 CAMERA_REFERENCES), NO con un protocolo clínico estandarizado (Knudtson).
 Es un proxy relativo para uso del proyecto, no un diagnóstico.
 
+El reporte incluye aparte la detección de retinopatía diabética (fundus/retinopathy.py). No se mezcla
+con el score vascular: miden cosas distintas.
+
 Uso (imagen ORIGINAL, no fundus_processed/ — ver nota de dominio en vascular/segmentation.py):
   python vascular/risk_score.py --input fundus_images/dataset_drive/DRIVE/training/images/21_training.tif \
       --mask masks/21_training_mask.png --session paciente01
@@ -34,6 +37,7 @@ from vascular.overlay import side_by_side_av
 from fundus.preprocess import preprocess_image
 from fundus.color_balance import gray_world_balance, remove_reflections
 from fundus.storage import load_image, dicom_metadata
+from fundus.retinopathy import predict_retinopathy, DEFAULT_MODEL_PATH as RD_MODEL_PATH
 
 # Score (2026-12-30): densidad vascular + AVR. Cada una se mide como cuánto cae por debajo de la
 # mediana de los SANOS de la misma cámara, en desvíos robustos (1.4826 * MAD); el score es el
@@ -204,6 +208,7 @@ def main():
     av_probs = get_av_probs(image, av_model_path)
     metrics = compute_metrics(image, vessel_mask, av_model_path, av_probs=av_probs)
     risk = compute_risk(metrics, args.camera)
+    retinopathy = predict_retinopathy(image)
     image_warning = None
     if metrics["vascular_density"] < MIN_READABLE_DENSITY:
         image_warning = "Casi no se ven vasos: revisar la calidad de la foto antes de usar el resultado"
@@ -227,6 +232,13 @@ def main():
         print("[WARN] Sin AVR: el score usa solo la densidad vascular")
     if image_warning:
         print(f"[WARN] {image_warning}")
+    if retinopathy is None:
+        print(f"Retinopatía diabética: no disponible (falta {RD_MODEL_PATH})")
+    else:
+        print(f"Retinopatía diabética (experimental): {retinopathy['result']} "
+              f"(grado esperado {retinopathy['expected_grade']} de 4)")
+        if retinopathy["result"] != "sin signos detectados":
+            print("  Otras enfermedades de la retina también pueden activarlo: revisar la foto")
     print("─" * 45)
 
     output_dir = Path(args.output)
@@ -244,13 +256,17 @@ def main():
         "risk_factors": risk["factors"],
         "risk_deviations": risk["deviations"],
         "risk_camera_reference": args.camera,
+        "retinopathy": retinopathy,
         "image_warning": image_warning,
         "disclaimer": f"Score proxy relativo a {CAMERA_REFERENCES[args.camera]['n']} sanos del dataset {args.camera.upper()}, no validado "
                        "clínicamente: no detecta cerca de la mitad de los enfermos, BAJO no descarta enfermedad. "
                        "El AVR (si está disponible) usa una zona de medición simplificada, no el "
                        "protocolo clínico estandarizado (Knudtson revised formula, 6 vasos principales). "
                        "El clasificador arteria/vena acierta 93-96% en fotos apartadas de RITE, HRF y RAV; "
-                       "con otras cámaras puede ser menor, y puede confundir un vaso completo.",
+                       "con otras cámaras puede ser menor, y puede confundir un vaso completo. "
+                       "La detección de retinopatía es experimental: con el corte 'posible' detecta 80-93% de los "
+                       "casos con 13-34% de falsas alarmas, otras enfermedades también la activan y el grado "
+                       "exacto no es fiable.",
     }
     with open(report_path, "w") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
