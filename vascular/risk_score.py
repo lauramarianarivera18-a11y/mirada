@@ -12,7 +12,8 @@ CAMERA_REFERENCES), NO con un protocolo clínico estandarizado (Knudtson).
 Es un proxy relativo para uso del proyecto, no un diagnóstico.
 
 El reporte incluye aparte la detección de retinopatía diabética (fundus/retinopathy.py). No se mezcla
-con el score vascular: miden cosas distintas.
+con el score vascular: miden cosas distintas. El detector de lesiones (fundus/lesion_seg.py) la
+respalda y guarda una imagen con lo que marcó, pero no cambia su resultado.
 
 Uso (imagen ORIGINAL, no fundus_processed/ — ver nota de dominio en vascular/segmentation.py):
   python vascular/risk_score.py --input fundus_images/dataset_drive/DRIVE/training/images/21_training.tif \
@@ -38,6 +39,7 @@ from fundus.preprocess import preprocess_image
 from fundus.color_balance import gray_world_balance, remove_reflections
 from fundus.storage import load_image, dicom_metadata
 from fundus.retinopathy import predict_retinopathy, DEFAULT_MODEL_PATH as RD_MODEL_PATH
+from fundus.lesion_seg import detect_lesions, DEFAULT_MODEL_PATH as LESION_MODEL_PATH
 
 # Score (2026-12-30): densidad vascular + AVR. Cada una se mide como cuánto cae por debajo de la
 # mediana de los SANOS de la misma cámara, en desvíos robustos (1.4826 * MAD); el score es el
@@ -209,6 +211,8 @@ def main():
     metrics = compute_metrics(image, vessel_mask, av_model_path, av_probs=av_probs)
     risk = compute_risk(metrics, args.camera)
     retinopathy = predict_retinopathy(image)
+    lesions, lesion_image = detect_lesions(image)
+    red = lesions is not None and lesions["red_lesions"]
     image_warning = None
     if metrics["vascular_density"] < MIN_READABLE_DENSITY:
         image_warning = "Casi no se ven vasos: revisar la calidad de la foto antes de usar el resultado"
@@ -235,15 +239,29 @@ def main():
     if retinopathy is None:
         print(f"Retinopatía diabética: no disponible (falta {RD_MODEL_PATH})")
     else:
-        print(f"Retinopatía diabética (experimental): {retinopathy['result']} "
+        none_found = retinopathy["result"] == "sin signos detectados"
+        support = "" if not red else ", pero hay lesiones rojas marcadas" if none_found else ", con lesiones rojas visibles"
+        print(f"Retinopatía diabética (experimental): {retinopathy['result']}{support} "
               f"(grado esperado {retinopathy['expected_grade']} de 4)")
-        if retinopathy["result"] != "sin signos detectados":
+        if not none_found or red:
             print("  Otras enfermedades de la retina también pueden activarlo: revisar la foto")
+    if lesions is None:
+        print(f"Lesiones: no disponible (falta {LESION_MODEL_PATH})")
+    else:
+        c = lesions["counts"]
+        print(f"Marcas rojas:     {c['hemorragias']} hemorragias, {c['microaneurismas']} microaneurismas"
+              + ("" if red else " (dentro de lo que se ve en retinas sanas)"))
+        print(f"Marcas claras:    {c['exudados duros']} exudados duros, {c['exudados blandos']} blandos "
+              "(pueden ser reflejos)")
     print("─" * 45)
 
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
     report_path = output_dir / f"{args.session}_{date.today().isoformat()}.json"
+    lesion_path = None
+    if lesion_image is not None:
+        lesion_path = report_path.with_name(report_path.stem + "_lesiones.jpg")
+        cv2.imwrite(str(lesion_path), lesion_image, [cv2.IMWRITE_JPEG_QUALITY, 92])
     report = {
         "session": args.session,
         "date": date.today().isoformat(),
@@ -257,6 +275,8 @@ def main():
         "risk_deviations": risk["deviations"],
         "risk_camera_reference": args.camera,
         "retinopathy": retinopathy,
+        "lesions": lesions,
+        "lesion_image": str(lesion_path) if lesion_path else None,
         "image_warning": image_warning,
         "disclaimer": f"Score proxy relativo a {CAMERA_REFERENCES[args.camera]['n']} sanos del dataset {args.camera.upper()}, no validado "
                        "clínicamente: no detecta cerca de la mitad de los enfermos, BAJO no descarta enfermedad. "
@@ -266,11 +286,14 @@ def main():
                        "con otras cámaras puede ser menor, y puede confundir un vaso completo. "
                        "La detección de retinopatía es experimental: con el corte 'posible' detecta 80-93% de los "
                        "casos con 13-34% de falsas alarmas, otras enfermedades también la activan y el grado "
-                       "exacto no es fiable.",
+                       "exacto no es fiable. Las lesiones marcadas son una ayuda para saber dónde mirar: puede "
+                       "haber lesiones sin marcar y marcas falsas, sobre todo exudados en fotos con reflejos.",
     }
     with open(report_path, "w") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
     print(f"Reporte guardado en: {report_path}")
+    if lesion_path:
+        print(f"Imagen de lesiones:  {lesion_path}")
 
     if args.show:
         p_artery, p_vein = av_probs
