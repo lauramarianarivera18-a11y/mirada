@@ -2,9 +2,9 @@
 Commit 10 — Métricas vasculares y score de riesgo.
 
 El doc original pedía AVR (razón arteria/vena). Al principio no se calculaba (DRIVE/commit 9
-no distinguen arteria de vena), pero se sumó vascular/av_classifier.py (entrenado sobre RITE,
-que sí tiene esa distinción) + vascular/avr.py para calcular un AVR real. Si el modelo
-(models/av_classifier.pth) no está entrenado, o no se detecta el disco óptico, cae de nuevo
+no distinguen arteria de vena), pero se sumó un clasificador A/V (hoy vascular/av_seg.py, entrenado
+sobre RITE, HRF-AV, LES-AV y RAV) + vascular/avr.py para calcular un AVR real. Si el modelo
+(models/av_seg_a.pth) no está entrenado, o no se detecta el disco óptico, cae de nuevo
 al proxy sin AVR (calibre, variabilidad, densidad, tortuosidad).
 
 Los umbrales del score están calibrados contra la distribución observada en los 15 sanos de HRF
@@ -66,10 +66,17 @@ from fundus.storage import load_image, dicom_metadata
 REL_VARIABILITY_HIGH = 0.579  # variabilidad de calibre (std/mean) por encima de esto: vaso irregular
 TORTUOSITY_HIGH = 1.087       # tortuosidad por encima de esto: vasos más curvados de lo típico
 DENSITY_LOW = 0.138           # densidad vascular por debajo de esto: posible rarefacción vascular
-AVR_LOW = 0.623               # AVR por debajo de esto: arterias angostas (0.629 con el disco anterior)
+#
+# AVR_LOW recalibrado 2026-12-30 (mismo p25 de los 15 sanos HRF) al cambiar el clasificador A/V a
+# models/av_seg_a.pth. El anterior llamaba arteria a muchas venas y achicaba el AVR (~0.2-0.3 bajo el
+# calculado con las etiquetas del experto); el nuevo no tiene sesgo (HRF apartado: error abs. 0.033).
+# AUC del AVR sanos vs RD: 0.34 -> 0.84 (IC95 0.68-0.96); glaucoma 0.46 -> 0.69 (0.49-0.86, no
+# concluyente). HRF (BAJO/MOD/ALTO): sanos 3/9/3, RD 0/2/13, glaucoma 3/7/5. Orientativo: n=15 por
+# grupo, umbral ajustado en esos mismos sanos y 33 de las 45 fotos se usaron en el entrenamiento A/V.
+AVR_LOW = 0.896               # AVR por debajo de esto: arterias angostas (0.623 con av_classifier_gw.pth)
 
 DEFAULT_OUTPUT = "reports/"
-AV_MODEL_PATH = "models/av_classifier_gw.pth"  # 2026-12-28: entrenado con gray-world+reflejos (antes: av_classifier.pth, crudo)
+AV_MODEL_PATH = "models/av_seg_a.pth"  # 2026-12-30: vascular/av_seg.py, fase A (antes: av_classifier_gw.pth)
 
 
 def parse_args():
@@ -78,7 +85,7 @@ def parse_args():
     p.add_argument("--mask", type=str, required=True, help="Máscara de vasos (commit 9)")
     p.add_argument("--session", type=str, required=True, help="Identificador de sesión/paciente")
     p.add_argument("--output", type=str, default=DEFAULT_OUTPUT, help="Carpeta de reportes (default: reports/)")
-    p.add_argument("--av-model", type=str, default=AV_MODEL_PATH, help="Checkpoint del clasificador A/V")
+    p.add_argument("--av-model", type=str, default=AV_MODEL_PATH, help="Checkpoint del clasificador A/V (AVR_LOW solo vale para el default)")
     p.add_argument("--show", action="store_true", help="Muestra original + arteria (rojo) / vena (azul)")
     return p.parse_args()
 
@@ -87,11 +94,15 @@ def get_av_probs(frame_bgr, av_model_path: Path):
     """
     Retorna (p_artery, p_vein) del clasificador A/V, o (None, None) si no está entrenado.
     frame_bgr: imagen ORIGINAL (no CLAHE). Se le aplica gray-world + reflejos, el mismo
-    preprocesado con el que se entrenó models/av_classifier_gw.pth (y unet_drive_gw.pth).
+    preprocesado con el que se entrenaron los dos modelos. Acepta models/av_seg_a.pth y también el
+    anterior, models/av_classifier_gw.pth (con --av-model; AVR_LOW está calibrado para el nuevo).
     """
     if not av_model_path.exists():
         return None, None
     model, mean, std, trt = _load_av_model(av_model_path)
+    if mean is None:  # vascular/av_seg.py: normaliza por foto y ve el campo entero a 1024 px
+        from vascular.av_seg import predict_av
+        return predict_av(model, frame_bgr)
     clean = remove_reflections(gray_world_balance(frame_bgr))
     rgb = cv2.cvtColor(clean, cv2.COLOR_BGR2RGB)
     if trt is not None:  # motor TensorRT (vascular/trt_infer.py): mismas baldosas, en la GPU
@@ -109,6 +120,10 @@ def _load_av_model(av_model_path: Path):
     key = str(Path(av_model_path).resolve())
     if key not in _AV_CACHE:
         ckpt = torch.load(av_model_path, map_location="cpu", weights_only=False)
+        if "fov_px" in ckpt:  # modelo de vascular/av_seg.py
+            from vascular.av_seg import load_av_seg
+            _AV_CACHE[key] = (load_av_seg(av_model_path), None, None, None)
+            return _AV_CACHE[key]
         model = UNet(out_ch=2, base=ckpt["base_channels"], depth=ckpt["depth"])
         model.load_state_dict(ckpt["state_dict"])
         model.to(get_device()).eval()
@@ -235,8 +250,8 @@ def main():
         "disclaimer": "Score proxy calibrado contra los sanos del dataset HRF, no validado clínicamente. "
                        "El AVR (si está disponible) usa una zona de medición simplificada, no el "
                        "protocolo clínico estandarizado (Knudtson revised formula, 6 vasos principales). "
-                       "El clasificador arteria/vena tiene ~72% de exactitud (vs. 50% al azar) — en "
-                       "algunas imágenes el AVR puede salir fisiológicamente implausible (>1.0).",
+                       "El clasificador arteria/vena acierta 93-96% en fotos apartadas de RITE, HRF y RAV; "
+                       "con otras cámaras puede ser menor, y puede confundir un vaso completo.",
     }
     with open(report_path, "w") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
